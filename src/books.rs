@@ -1,6 +1,8 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use crate::suggest::closest;
+
 pub struct BookDef {
     pub name: &'static str,
     pub aliases: &'static [&'static str],
@@ -11,6 +13,34 @@ pub struct BookDef {
 /// leading book number are all ignored.
 pub fn normalize_book(input: &str) -> Option<&'static str> {
     book_lookup().get(&normalize_key(input)).copied()
+}
+
+/// The error for a name `normalize_book` rejects, suggesting the book that was
+/// probably meant.
+pub fn unknown_book(input: &str) -> anyhow::Error {
+    match suggest_book(input) {
+        Some(book) => anyhow::anyhow!("Unknown book: {}. Did you mean {}?", input, book),
+        None => anyhow::anyhow!("Unknown book: {} (`bible books` lists them)", input),
+    }
+}
+
+fn suggest_book(input: &str) -> Option<&'static str> {
+    // Book numbers are compared exactly: "4 John" is not a typo for "1 John".
+    fn split_number(key: &str) -> (&str, &str) {
+        key.split_at(key.bytes().take_while(u8::is_ascii_digit).count())
+    }
+    let key = normalize_key(input);
+    let (number, name) = split_number(&key);
+    let spellings: Vec<(String, &'static str)> = BOOKS
+        .iter()
+        .flat_map(|book| book_spellings(book).map(|s| (normalize_key(s), book.name)))
+        .collect();
+    let candidates = spellings.iter().filter_map(|(spelling, book)| {
+        let (n, rest) = split_number(spelling);
+        // Short abbreviations are one edit away from almost anything.
+        (n == number && rest.trim().len() >= 4).then_some((rest.trim(), *book))
+    });
+    closest(name.trim(), candidates)
 }
 
 /// Every accepted spelling of every book, keyed by `normalize_key`. Built once:
@@ -510,6 +540,24 @@ mod tests {
                     assert_eq!(other, book.name, "'{}' is ambiguous", key);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn suggests_the_book_a_typo_meant() {
+        for (input, expected) in [
+            ("Jhon", Some("John")),
+            ("1 Jhon", Some("1 John")),
+            ("Genisis", Some("Genesis")),
+            ("Phillipians", Some("Philippians")),
+            ("1Corinthans", Some("1 Corinthians")),
+            ("Revalation", Some("Revelation")),
+            ("4 John", None),
+            ("Hezekiah", None),
+            ("love", None),
+            ("", None),
+        ] {
+            assert_eq!(suggest_book(input), expected, "{}", input);
         }
     }
 

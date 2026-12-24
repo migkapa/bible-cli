@@ -1,14 +1,13 @@
 use std::pin::Pin;
-use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::Stream;
 use reqwest::header::{HeaderMap, HeaderValue, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
-use crate::ai::{require_env, ProviderRequest, StreamEvent};
+use crate::ai::sse::SseBuffer;
+use crate::ai::{http_client, require_env, ApiError, ProviderRequest, StreamEvent};
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
@@ -36,9 +35,7 @@ impl AnthropicClient {
             headers.insert("anthropic-version", HeaderValue::from_static(ANTHROPIC_VERSION));
             headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
 
-            let http = reqwest::Client::builder()
-                .timeout(DEFAULT_TIMEOUT)
-                .build()?;
+            let http = http_client()?;
 
             let response = http
                 .post(ANTHROPIC_URL)
@@ -57,42 +54,20 @@ impl AnthropicClient {
 
             yield StreamEvent::Start;
 
-            let mut buffer = String::new();
+            let mut buffer = SseBuffer::default();
             let mut stream = response.bytes_stream();
 
             use futures::StreamExt;
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.context("Failed to read chunk")?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(line_end) = buffer.find('\n') {
-                    let line = buffer[..line_end].trim().to_string();
-                    buffer = buffer[line_end + 1..].to_string();
-
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    // Anthropic uses "event: type" followed by "data: {...}"
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        if let Ok(event) = serde_json::from_str::<AnthropicStreamEvent>(data) {
-                            match event.event_type.as_str() {
-                                "content_block_delta" => {
-                                    if let Some(delta) = event.delta {
-                                        if let Some(text) = delta.text {
-                                            if !text.is_empty() {
-                                                yield StreamEvent::Delta(text);
-                                            }
-                                        }
-                                    }
-                                }
-                                "message_stop" => {
-                                    yield StreamEvent::Done;
-                                    return;
-                                }
-                                _ => {}
-                            }
+                buffer.push(&chunk.context("Failed to read chunk")?);
+                while let Some(data) = buffer.next_data() {
+                    match parse_event(&data)? {
+                        Some(StreamEvent::Done) => {
+                            yield StreamEvent::Done;
+                            return;
                         }
+                        Some(event) => yield event,
+                        None => {}
                     }
                 }
             }
@@ -100,6 +75,27 @@ impl AnthropicClient {
             yield StreamEvent::Done;
         })
     }
+}
+
+/// Interpret one `data:` payload; `None` for events with nothing to show.
+fn parse_event(data: &str) -> Result<Option<StreamEvent>> {
+    let Ok(event) = serde_json::from_str::<AnthropicStreamEvent>(data) else {
+        return Ok(None);
+    };
+    Ok(match event.event_type.as_str() {
+        "content_block_delta" => event
+            .delta
+            .and_then(|delta| delta.text)
+            .filter(|text| !text.is_empty())
+            .map(StreamEvent::Delta),
+        "message_stop" => Some(StreamEvent::Done),
+        // Failures after the 200 response (e.g. overload) arrive as an event.
+        "error" => bail!(
+            "Anthropic stream failed: {}",
+            event.error.unwrap_or_default().message
+        ),
+        _ => None,
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -144,9 +140,33 @@ struct AnthropicStreamEvent {
     #[serde(rename = "type")]
     event_type: String,
     delta: Option<AnthropicDelta>,
+    error: Option<ApiError>,
 }
 
 #[derive(Debug, Deserialize)]
 struct AnthropicDelta {
     text: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stream_events() {
+        let delta =
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}"#;
+        assert!(matches!(parse_event(delta), Ok(Some(StreamEvent::Delta(t))) if t == "Hi"));
+        assert!(matches!(
+            parse_event(r#"{"type":"message_stop"}"#),
+            Ok(Some(StreamEvent::Done))
+        ));
+        assert!(matches!(parse_event(r#"{"type":"ping"}"#), Ok(None)));
+        let error =
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#;
+        assert_eq!(
+            parse_event(error).unwrap_err().to_string(),
+            "Anthropic stream failed: Overloaded"
+        );
+    }
 }

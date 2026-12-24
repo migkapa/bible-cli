@@ -1,7 +1,7 @@
 use anyhow::{bail, Result};
 use ratatui::widgets::ListState;
 
-use crate::books::BOOKS;
+use crate::books::{normalize_book, unknown_book, BOOKS};
 use crate::reference::{parse_reference, ReferenceQuery};
 use crate::verses::{max_chapter, Verse};
 
@@ -75,9 +75,12 @@ impl App {
     ) -> Result<Self> {
         let book_names: Vec<&'static str> = BOOKS.iter().map(|b| b.name).collect();
 
-        let initial_book = start_book
-            .and_then(|b| crate::books::normalize_book(&b).map(String::from))
-            .unwrap_or_else(|| "Genesis".to_string());
+        let initial_book = match start_book {
+            Some(book) => normalize_book(&book)
+                .ok_or_else(|| unknown_book(&book))?
+                .to_string(),
+            None => "Genesis".to_string(),
+        };
         let book_idx = book_names
             .iter()
             .position(|&name| name == initial_book)

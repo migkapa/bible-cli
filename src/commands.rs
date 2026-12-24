@@ -8,9 +8,11 @@ use regex::RegexBuilder;
 use std::io::{self, BufRead, Write};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
-use crate::ai::{AiProvider, ChatMessage, ProviderRequest, StreamEvent};
+use crate::ai::{env_value, AiProvider, ChatMessage, ProviderRequest, StreamEvent};
 use crate::bookmarks::{load_bookmarks, normalize_tag, save_bookmarks, Bookmark};
-use crate::books::{is_old_testament, normalize_book, osis_code, BOOKS, OT_BOOK_COUNT};
+use crate::books::{
+    is_old_testament, normalize_book, osis_code, unknown_book, BOOKS, OT_BOOK_COUNT,
+};
 use crate::cache::{
     installed_translations, known_source, known_translation, known_translations,
     load_default_translation, normalize_translation_id, preload, read_manifest, remove_translation,
@@ -158,7 +160,10 @@ fn load_translations(paths: &CachePaths, ids: &[String]) -> Result<Vec<Vec<Verse
 
 /// Load the active translation's verses, with an install hint if it is missing.
 fn load_active(paths: &CachePaths) -> Result<Vec<Verse>> {
-    load_verses(&paths.verses_path()).with_context(|| missing_cache_msg(&paths.translation))
+    if !paths.is_installed(&paths.translation) {
+        bail!("{}", missing_cache_msg(&paths.translation));
+    }
+    load_verses(&paths.verses_path())
 }
 
 pub fn run_read(args: &ReadArgs, paths: &CachePaths, output: &OutputStyle) -> Result<()> {
@@ -243,6 +248,7 @@ fn build_matcher(query: &str, regex: bool, word: bool) -> Result<regex::Regex> {
     } else {
         regex::escape(query)
     };
+    let inner = match_any_quote_style(&inner);
     let pattern = if word {
         format!(r"\b(?:{})\b", inner)
     } else {
@@ -252,6 +258,37 @@ fn build_matcher(query: &str, regex: bool, word: bool) -> Result<regex::Regex> {
         .case_insensitive(true)
         .build()
         .with_context(|| format!("Invalid regex: {}", query))
+}
+
+/// Let straight and curly quotes in a pattern match each other: translations
+/// print "Lord’s", but keyboards type "lord's". Escapes and bracketed classes
+/// in a user's regex are left as written.
+fn match_any_quote_style(pattern: &str) -> String {
+    let mut out = String::with_capacity(pattern.len());
+    let mut in_class = false;
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '\'' | '‘' | '’' if !in_class => {
+                out.push_str("['‘’]");
+                continue;
+            }
+            '"' | '“' | '”' if !in_class => {
+                out.push_str("[\"“”]");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
 }
 
 pub fn run_today(args: &TodayArgs, paths: &CachePaths, output: &OutputStyle) -> Result<()> {
@@ -306,8 +343,7 @@ pub fn run_random(args: &RandomArgs, paths: &CachePaths, output: &OutputStyle) -
 fn normalize_book_filter(book: Option<&str>) -> Result<Option<String>> {
     match book {
         Some(book) => {
-            let normalized =
-                normalize_book(book).ok_or_else(|| anyhow::anyhow!("Unknown book: {}", book))?;
+            let normalized = normalize_book(book).ok_or_else(|| unknown_book(book))?;
             Ok(Some(normalized.to_string()))
         }
         None => Ok(None),
@@ -363,6 +399,21 @@ pub fn run_echo(args: &EchoArgs, paths: &CachePaths, output: &OutputStyle) -> Re
     Ok(())
 }
 
+/// The error for a mood or topic that doesn't exist, listing the ones that do.
+fn unknown_name<'a>(
+    kind: &str,
+    name: &str,
+    available: impl Iterator<Item = &'a str>,
+) -> anyhow::Error {
+    let available: Vec<&str> = available.collect();
+    anyhow::anyhow!(
+        "Unknown {}: {} (available: {})",
+        kind,
+        name,
+        available.join(", ")
+    )
+}
+
 pub fn run_mood(args: &MoodArgs, paths: &CachePaths, output: &OutputStyle) -> Result<()> {
     if args.list || args.mood.is_none() {
         println!("Available moods:");
@@ -373,8 +424,8 @@ pub fn run_mood(args: &MoodArgs, paths: &CachePaths, output: &OutputStyle) -> Re
     }
 
     let mood_name = args.mood.as_ref().unwrap();
-    let mood =
-        find_mood(mood_name).ok_or_else(|| anyhow::anyhow!("Unknown mood: {}", mood_name))?;
+    let mood = find_mood(mood_name)
+        .ok_or_else(|| unknown_name("mood", mood_name, all_moods().iter().map(|m| m.name)))?;
 
     let verses = load_active(paths)?;
     let index = VerseIndex::build(&verses);
@@ -423,12 +474,19 @@ pub async fn run_ai(args: &AiArgs, paths: &CachePaths, output: &OutputStyle) -> 
         );
     }
 
+    let provider_name = args.provider.as_deref().unwrap_or_else(|| {
+        AiProvider::default_name(
+            env_value("OPENAI_API_KEY").is_some(),
+            env_value("ANTHROPIC_API_KEY").is_some(),
+        )
+    });
+
     if args.chat {
-        return run_ai_chat_streaming(args, &selected, output).await;
+        return run_ai_chat_streaming(args, provider_name, &selected, output).await;
     }
 
     // Non-chat mode: single request with streaming
-    run_ai_single_streaming(args, &selected, output).await
+    run_ai_single_streaming(args, provider_name, &selected, output).await
 }
 
 /// The model to use: an explicit `--model`, else the provider's default.
@@ -448,19 +506,22 @@ fn resolve_model(provider: &str, model: Option<&str>) -> Result<String> {
 
 async fn run_ai_single_streaming(
     args: &AiArgs,
+    provider_name: &str,
     selected: &[&Verse],
     output: &OutputStyle,
 ) -> Result<()> {
-    // Print verses first
+    // Fail on a bad provider or missing key before printing anything.
+    let provider = AiProvider::from_name(provider_name)?;
+    let model = resolve_model(provider_name, args.model.as_deref())?;
+
     for verse in selected {
         println!("{}", output.verse_line(verse));
     }
     println!();
 
-    let provider = AiProvider::from_name(&args.provider)?;
     let prompt = build_ai_prompt(selected);
     let request = ProviderRequest {
-        model: resolve_model(&args.provider, args.model.as_deref())?,
+        model,
         system: Some("You are a thoughtful Bible assistant.".to_string()),
         messages: vec![chat_message("user", prompt)],
         max_tokens: Some(args.max_tokens),
@@ -475,6 +536,9 @@ async fn run_ai_single_streaming(
     let mut first_token = true;
 
     while let Some(event) = stream.next().await {
+        if event.is_err() {
+            indicator.finish();
+        }
         match event? {
             StreamEvent::Start => {}
             StreamEvent::Delta(text) => {
@@ -509,6 +573,7 @@ async fn run_ai_single_streaming(
 
 async fn run_ai_chat_streaming(
     args: &AiArgs,
+    provider_name: &str,
     selected: &[&Verse],
     output: &OutputStyle,
 ) -> Result<()> {
@@ -516,8 +581,8 @@ async fn run_ai_chat_streaming(
     const MAX_HISTORY_MESSAGES: usize = 16;
     const SYSTEM_PROMPT: &str = "You are a thoughtful Bible assistant. Use the passage context in the conversation. Format your responses with markdown when helpful.";
 
-    let mut current_model = resolve_model(&args.provider, args.model.as_deref())?;
-    let mut current_provider = args.provider.to_lowercase();
+    let mut current_model = resolve_model(provider_name, args.model.as_deref())?;
+    let mut current_provider = provider_name.to_lowercase();
 
     // Print verses
     output.print_separator();
@@ -670,7 +735,9 @@ async fn run_ai_chat_streaming(
         println!();
 
         // Add assistant response to history
-        if !response_text.is_empty() {
+        if response_text.is_empty() {
+            history.pop(); // Drop the unanswered question so a retry starts clean
+        } else {
             history.push(chat_message("assistant", &response_text));
             trim_chat_history(&mut history, BASE_MESSAGES, MAX_HISTORY_MESSAGES);
         }
@@ -766,7 +833,8 @@ pub fn run_topic(args: &TopicArgs, paths: &CachePaths, output: &OutputStyle) -> 
     }
 
     let name = args.topic.as_ref().unwrap();
-    let topic = find_topic(name).ok_or_else(|| anyhow::anyhow!("Unknown topic: {}", name))?;
+    let topic = find_topic(name)
+        .ok_or_else(|| unknown_name("topic", name, all_topics().iter().map(|t| t.name)))?;
 
     if args.refs_only {
         for r in topic.refs {
@@ -1907,6 +1975,33 @@ mod tests {
             "my-model"
         );
         assert!(resolve_model("gemini", None).is_err());
+    }
+
+    #[test]
+    fn default_provider_follows_the_available_key() {
+        assert_eq!(AiProvider::default_name(false, false), "openai");
+        assert_eq!(AiProvider::default_name(true, true), "openai");
+        assert_eq!(AiProvider::default_name(true, false), "openai");
+        assert_eq!(AiProvider::default_name(false, true), "anthropic");
+    }
+
+    #[test]
+    fn search_ignores_quote_style() {
+        let found = |query: &str, regex, word, text: &str| {
+            build_matcher(query, regex, word).unwrap().is_match(text)
+        };
+        for query in ["lord's", "lord’s"] {
+            for text in ["the Lord's house", "the Lord’s house"] {
+                assert!(found(query, false, false, text));
+                assert!(found(query, false, true, text));
+                assert!(found(query, true, false, text));
+            }
+        }
+        assert!(found("\"Come", false, false, "said, “Come"));
+        // Escapes and classes in a regex keep their meaning.
+        assert!(found(r"d\'s", true, false, "Lord's"));
+        assert!(found("[a'-]s", true, false, "Lord's"));
+        assert!(found(r"[\]']s", true, false, "Lord's"));
     }
 
     #[test]

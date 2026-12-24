@@ -2,7 +2,7 @@ use std::fmt;
 
 use anyhow::{anyhow, bail, Result};
 
-use crate::books::{is_single_chapter, normalize_book};
+use crate::books::{is_single_chapter, normalize_book, unknown_book};
 
 /// A parsed scripture reference. Depending on which fields are set it can denote
 /// a whole book, a chapter or run of chapters, a single verse, a verse range
@@ -143,7 +143,7 @@ fn parse_passage(input: &str) -> Result<ReferenceQuery> {
         None => split_trailing_numbers(text)?,
     };
 
-    let book = normalize_book(&book_part).ok_or_else(|| anyhow!("Unknown book: {}", book_part))?;
+    let book = normalize_book(&book_part).ok_or_else(|| unknown_book(&book_part))?;
     query.book = book.to_string();
     if !has_colon && is_single_chapter(book) {
         apply_single_chapter_shorthand(&mut query);

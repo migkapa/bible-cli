@@ -170,8 +170,18 @@ impl<'a> VerseIndex<'a> {
                 max,
                 if max == 1 { "" } else { "s" }
             ),
-            Some(_) if query.verse.is_some() && query.verse_end.is_none() => {
-                anyhow!("{} not found", query)
+            Some(chapter) if query.chapter_end.is_none() => {
+                let first = query.verse_list.iter().copied().min().or(query.verse);
+                match (first, self.chapter(&query.book, chapter).last()) {
+                    (Some(first), Some(last)) if first > last.verse => anyhow!(
+                        "{} not found: {} {} has {} verses",
+                        query,
+                        query.book,
+                        chapter,
+                        last.verse
+                    ),
+                    _ => anyhow!("{} not found", query),
+                }
             }
             _ => anyhow!("No verses found for {}", query),
         }
@@ -383,8 +393,14 @@ mod tests {
             let queries = parse_references(&[input.to_string()]).unwrap();
             index.resolve_all(&queries).unwrap_err().to_string()
         };
-        assert_eq!(err("John 3:99"), "John 3:99 not found");
-        assert_eq!(err("Jude 1:30-40"), "No verses found for Jude 1:30-40");
+        assert_eq!(
+            err("John 3:99"),
+            "John 3:99 not found: John 3 has 36 verses"
+        );
+        assert_eq!(
+            err("Jude 1:30-40"),
+            "Jude 1:30-40 not found: Jude 1 has 25 verses"
+        );
         assert_eq!(err("Romans 99"), "Romans has 8 chapters");
         assert_eq!(err("Genesis 1"), "Genesis is not in this translation");
     }
