@@ -1,14 +1,13 @@
 use std::pin::Pin;
-use std::time::Duration;
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::Stream;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
-use crate::ai::{require_env, ProviderRequest, StreamEvent};
+use crate::ai::sse::SseBuffer;
+use crate::ai::{http_client, require_env, ApiError, ProviderRequest, StreamEvent};
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
 const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
 
 #[derive(Debug, Clone)]
@@ -30,9 +29,7 @@ impl OpenAiClient {
         let openai_request = OpenAiChatCompletionRequest::from_request(request);
 
         Box::pin(async_stream::try_stream! {
-            let http = reqwest::Client::builder()
-                .timeout(DEFAULT_TIMEOUT)
-                .build()?;
+            let http = http_client()?;
 
             let response = http
                 .post(OPENAI_URL)
@@ -52,37 +49,20 @@ impl OpenAiClient {
 
             yield StreamEvent::Start;
 
-            let mut buffer = String::new();
+            let mut buffer = SseBuffer::default();
             let mut stream = response.bytes_stream();
 
             use futures::StreamExt;
             while let Some(chunk) = stream.next().await {
-                let chunk = chunk.context("Failed to read chunk")?;
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-                while let Some(line_end) = buffer.find('\n') {
-                    let line = buffer[..line_end].trim().to_string();
-                    buffer = buffer[line_end + 1..].to_string();
-
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    if let Some(data) = line.strip_prefix("data: ") {
-                        if data == "[DONE]" {
+                buffer.push(&chunk.context("Failed to read chunk")?);
+                while let Some(data) = buffer.next_data() {
+                    match parse_event(&data)? {
+                        Some(StreamEvent::Done) => {
                             yield StreamEvent::Done;
                             return;
                         }
-
-                        if let Ok(parsed) = serde_json::from_str::<OpenAiStreamChunk>(data) {
-                            if let Some(choice) = parsed.choices.first() {
-                                if let Some(content) = &choice.delta.content {
-                                    if !content.is_empty() {
-                                        yield StreamEvent::Delta(content.clone());
-                                    }
-                                }
-                            }
-                        }
+                        Some(event) => yield event,
+                        None => {}
                     }
                 }
             }
@@ -90,6 +70,26 @@ impl OpenAiClient {
             yield StreamEvent::Done;
         })
     }
+}
+
+/// Interpret one `data:` payload; `None` for chunks with nothing to show.
+fn parse_event(data: &str) -> Result<Option<StreamEvent>> {
+    if data == "[DONE]" {
+        return Ok(Some(StreamEvent::Done));
+    }
+    let Ok(chunk) = serde_json::from_str::<OpenAiStreamChunk>(data) else {
+        return Ok(None);
+    };
+    if let Some(error) = chunk.error {
+        bail!("OpenAI stream failed: {}", error.message);
+    }
+    Ok(chunk
+        .choices
+        .into_iter()
+        .next()
+        .and_then(|choice| choice.delta.content)
+        .filter(|text| !text.is_empty())
+        .map(StreamEvent::Delta))
 }
 
 #[derive(Debug, Serialize)]
@@ -148,10 +148,30 @@ struct OpenAiDelta {
 
 #[derive(Debug, Deserialize)]
 struct OpenAiStreamChunk {
+    #[serde(default)]
     choices: Vec<OpenAiStreamChoice>,
+    error: Option<ApiError>,
 }
 
 #[derive(Debug, Deserialize)]
 struct OpenAiStreamChoice {
     delta: OpenAiDelta,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_stream_events() {
+        let delta = r#"{"choices":[{"delta":{"content":"Hi"}}]}"#;
+        assert!(matches!(parse_event(delta), Ok(Some(StreamEvent::Delta(t))) if t == "Hi"));
+        assert!(matches!(parse_event("[DONE]"), Ok(Some(StreamEvent::Done))));
+        assert!(matches!(parse_event(r#"{"choices":[]}"#), Ok(None)));
+        let error = r#"{"error":{"message":"The server had an error"}}"#;
+        assert_eq!(
+            parse_event(error).unwrap_err().to_string(),
+            "OpenAI stream failed: The server had an error"
+        );
+    }
 }

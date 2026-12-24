@@ -89,7 +89,8 @@ bible search love --format ndjson | jq -r .id | head -3 | xargs -n1 bible read
 ## Search
 
 Matches are highlighted, and an interactive terminal tells you when results were
-cut off ("Showing 5 of 547 matches"). Quotes are optional for phrases:
+cut off ("Showing 5 of 547 matches"). Quotes are optional for phrases, and
+straight and curly apostrophes match each other (`lord's` finds "Lord’s"):
 
 ```bash
 bible search love one another --testament nt
@@ -236,7 +237,9 @@ bible ai "Matthew 5:3-12" --provider anthropic
 ```
 
 Default models are `gpt-4o-mini` (OpenAI) and `claude-haiku-4-5-20251001`
-(Anthropic); pick another with `--model`. Passages are limited to 300 verses.
+(Anthropic); pick another with `--model`. Without `--provider`, OpenAI is used
+unless `ANTHROPIC_API_KEY` is the only key set. `--temperature` applies to
+OpenAI only. Passages are limited to 300 verses.
 
 Chat mode keeps a continuous conversation around the selected passage:
 

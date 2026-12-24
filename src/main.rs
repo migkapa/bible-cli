@@ -11,6 +11,7 @@ mod moods;
 mod output;
 mod plans;
 mod reference;
+mod suggest;
 mod topics;
 mod tui;
 mod verses;

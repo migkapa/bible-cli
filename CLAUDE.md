@@ -39,6 +39,8 @@ This is a Rust CLI application for reading the Bible (KJV by default, with more 
 - `cli.rs`: Clap-based argument parsing with all subcommands and their args
 - `commands.rs`: Command handlers that orchestrate the other modules
 - `ai/mod.rs`: OpenAI and Anthropic streaming clients; `AiProvider::default_model` gives each provider its own default model
+- `ai/sse.rs`: Splits a streamed response into `data:` payloads; decodes only complete lines, since chunks can end mid-character. Each client's `parse_event` turns a payload into a `StreamEvent` and must surface mid-stream `error` payloads
+- `suggest.rs`: Edit-distance "did you mean" matching; report unknown books through `books::unknown_book`
 - `moods.rs`: Predefined verse collections for moods like "peace", "courage", "wisdom"
 - `topics.rs`: Curated doctrinal/study verse collections (faith, grace, salvation, ...), same shape as `moods.rs`
 - `plans.rs`: Built-in reading plans (`bible-1y`, `nt-90`, `gospels-30`, `psalms-proverbs-31`). Day portions are derived from the cached corpus at runtime (`build_days` chunks chapters evenly), so any installed translation works; progress persists in `~/.bible-cli/plan.json` (`PlanState`)

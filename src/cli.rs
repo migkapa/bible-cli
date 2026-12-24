@@ -451,9 +451,10 @@ pub struct AiArgs {
     #[arg(required = true)]
     pub reference: Vec<String>,
 
-    /// AI provider: openai or anthropic.
-    #[arg(long, default_value = "openai")]
-    pub provider: String,
+    /// AI provider: openai or anthropic (default: openai, or anthropic when
+    /// only ANTHROPIC_API_KEY is set).
+    #[arg(long)]
+    pub provider: Option<String>,
 
     /// Model name (default: gpt-4o-mini for openai, claude-haiku-4-5-20251001
     /// for anthropic).
@@ -463,6 +464,7 @@ pub struct AiArgs {
     #[arg(long, default_value_t = 256)]
     pub max_tokens: u32,
 
+    /// Sampling temperature (OpenAI only; ignored for Anthropic).
     #[arg(long, default_value_t = 0.7)]
     pub temperature: f32,
 

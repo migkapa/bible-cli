@@ -155,6 +155,7 @@ mod tests {
         assert!(App::new(corpus(), None, Some("John 3:99".into()), "kjv".into()).is_err());
         assert!(App::new(corpus(), None, Some("Hezekiah 1".into()), "kjv".into()).is_err());
         assert!(App::new(corpus(), None, Some("John 0".into()), "kjv".into()).is_err());
+        assert!(App::new(corpus(), Some("Jhon".into()), None, "kjv".into()).is_err());
     }
 
     #[test]
